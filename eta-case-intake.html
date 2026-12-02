@@ -46,16 +46,25 @@ const SAVE_TTL_MS = 12 * 60 * 60 * 1000;
 
 async function callSubmit(payload) {
   let res;
+  const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctl ? setTimeout(() => ctl.abort(), 25000) : null;
   try {
     res = await fetch(SUBMIT_API, {
       method: "POST",
       headers: { "Content-Type": "application/json", "apikey": SB_PUBLISHABLE },
       body: JSON.stringify(payload),
+      signal: ctl ? ctl.signal : undefined,
     });
-  } catch (e) { return { ok: false, error: "offline" }; }
+  } catch (e) {
+    if (timer) clearTimeout(timer);
+    return { ok: false, error: e && e.name === "AbortError" ? "timeout" : "offline" };
+  }
+  if (timer) clearTimeout(timer);
   let data = {};
   try { data = await res.json(); } catch (e) {}
-  return res.ok && data.ok ? data : { ok: false, error: data.error || "failed" };
+  // A save only counts when the server hands back the id of the saved row.
+  if (res.ok && data.ok && data.submission_id) return data;
+  return { ok: false, error: (data && data.error) || "failed" };
 }
 
 const esc = s => String(s == null ? "" : s).replace(/[<>&"]/g, c => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" }[c]));
@@ -740,7 +749,7 @@ function ScreenView({ screen, answers, onAnswer, onOther, onNext, onBack, stepNu
   );
 }
 
-function ReviewScreen({ screens, answers, onEdit, onSubmit, busy, error }) {
+function ReviewScreen({ screens, answers, onEdit, onSubmit, onDownload, busy, error }) {
   useEffect(() => { try { window.scrollTo(0, 0); } catch (e) {} }, []);
   const missing = screens.flatMap(s => s.questions).filter(q => !hasAnswer(q, answers[q.id])).length;
   return (
@@ -772,7 +781,13 @@ function ReviewScreen({ screens, answers, onEdit, onSubmit, busy, error }) {
       </div>
       <div style={{ position: "sticky", bottom: 0, background: NAVY, borderTop: `1px solid ${BORDER}`, padding: "14px 20px calc(14px + env(safe-area-inset-bottom, 0px))" }}>
         <div style={{ maxWidth: 720, margin: "0 auto" }}>
-          {error && <p role="alert" style={{ fontSize: 13, color: "#E8A0A0", lineHeight: 1.5, marginBottom: 10 }}>{error}</p>}
+          {error && (
+            <div role="alert" style={{ border: "1px solid #E8A0A0", background: "rgba(232,160,160,.10)", borderRadius: 10, padding: "12px 14px", marginBottom: 12 }}>
+              <div style={{ fontSize: 14, fontWeight: 700, color: "#F2B8B8", marginBottom: 4 }}>Your answers were not sent</div>
+              <p style={{ fontSize: 13, color: OFFWHITE, lineHeight: 1.55, margin: 0 }}>{error}</p>
+              <button onClick={onDownload} style={{ marginTop: 10, padding: "8px 14px", borderRadius: 8, fontSize: 13, fontWeight: 600, background: "rgba(255,255,255,.06)", border: `1px solid ${BORDER}`, color: OFFWHITE }}>Download a copy of my answers (PDF)</button>
+            </div>
+          )}
           <button onClick={onSubmit} disabled={busy} style={{ display: "block", width: "100%", padding: 16, borderRadius: 11, background: busy ? "rgba(200,169,110,.5)" : GOLD, color: NAVY, fontSize: 15, fontWeight: 700, letterSpacing: ".03em" }}>{busy ? "Submitting…" : error ? "Try again →" : "Submit →"}</button>
         </div>
       </div>
@@ -906,9 +921,22 @@ function App() {
     if (i >= 0) { setStep(i); setEditing(true); setView("flow"); }
   };
 
+  const downloadCopy = () => {
+    try {
+      const pdf = buildAnswersPdf(buildSummary(screens, answers), answers, null);
+      if (!pdf) { setSubmitError("We couldn't build the PDF on this device. Please call 773-318-9608 and we'll take your answers by phone."); return; }
+      const nm = (answers.client_name || "").trim().replace(/[^A-Za-z0-9]+/g, "-");
+      const a = document.createElement("a");
+      a.href = pdf.dataUri; a.download = "ETA-Design-Request" + (nm ? "-" + nm : "") + ".pdf";
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    } catch (e) { setSubmitError("We couldn't build the PDF on this device. Please call 773-318-9608 and we'll take your answers by phone."); }
+  };
+
+  const FAIL_TAIL = " If it keeps happening, download a copy below and email it to support@integratedplanningpartners.com, or call 773-318-9608.";
   const submit = async () => {
     if (busy) return;
     setBusy(true); setSubmitError("");
+    try {
     // Only answers to questions that are currently shown are sent.
     const shownIds = new Set(screens.flatMap(s => s.questions.map(q => q.id)));
     const clean = {};
@@ -926,8 +954,10 @@ function App() {
       if (!res.ok) {
         setBusy(false);
         setSubmitError(res.error === "offline"
-          ? "We couldn't reach our server. Check your connection and tap Try again. Your answers are saved on this device."
-          : "Something went wrong sending your answers. Please tap Try again, or call 773-318-9608 if it keeps happening.");
+          ? "We couldn't reach our server. Check your connection and tap Try again. Your answers are still saved on this device." + FAIL_TAIL
+          : res.error === "timeout"
+          ? "Sending took too long. Check your connection and tap Try again. Your answers are still saved on this device." + FAIL_TAIL
+          : "Something went wrong on our end. Tap Try again. Your answers are still saved on this device." + FAIL_TAIL);
         return;
       }
       notifyTeam(answers, headlineLines(screens, answers), res.submission_id, buildSummary(screens, answers));
@@ -935,14 +965,18 @@ function App() {
     clearSaved();
     setBusy(false);
     setView("thanks");
+    } catch (e) {
+      setBusy(false);
+      setSubmitError("Something went wrong before your answers could be sent. Tap Try again. Your answers are still saved on this device." + FAIL_TAIL);
+    }
   };
 
   // Hidden honeypot field: people never see it; form-filling bots do.
-  const trap = <input tabIndex={-1} autoComplete="off" aria-hidden="true" value={honeypot} onChange={e => setHoneypot(e.target.value)} name="website" style={{ position: "absolute", left: "-9999px", width: 1, height: 1, opacity: 0 }} />;
+  const trap = <input tabIndex={-1} autoComplete="off" aria-hidden="true" value={honeypot} onChange={e => setHoneypot(e.target.value)} name="hp_ref_code" data-lpignore="true" data-1p-ignore="true" style={{ position: "absolute", left: "-9999px", width: 1, height: 1, opacity: 0 }} />;
 
   let body = null;
   if (view === "welcome") body = <WelcomeScreen onStart={start} hasSaved={hasSaved} onResume={resume} onClear={discardSaved} />;
-  else if (view === "review") body = <ReviewScreen screens={screens} answers={answers} onEdit={editQuestion} onSubmit={submit} busy={busy} error={submitError} />;
+  else if (view === "review") body = <ReviewScreen screens={screens} answers={answers} onEdit={editQuestion} onSubmit={submit} onDownload={downloadCopy} busy={busy} error={submitError} />;
   else if (view === "thanks") body = <ThanksScreen answers={answers} screens={screens} onStartOver={start} />;
   else if (view === "flow" && current) body = <ScreenView screen={current} answers={answers} onAnswer={setAnswer} onOther={setOther} onNext={next} onBack={back} stepNum={idx + 1} totalSteps={screens.length || 1} editing={editing} />;
   return <>{body}{trap}</>;
